@@ -50,8 +50,8 @@ export const MAX_ROM_BYTES = 64 * 1024 * 1024;
 /** Chunks per tick. 8 x 16KB is 128KB a turn — under a millisecond of copying. */
 const CHUNKS_PER_TICK = 8;
 
-/** A transfer this slow is a dead peer, not a slow one. */
-const TRANSFER_TIMEOUT_MS = 60_000;
+/** Maximum wait for the first chunk or for additional progress. */
+const TRANSFER_IDLE_MS = 60_000;
 
 export interface RomOffer {
   /** The game's own filename, for the log and the progress line. */
@@ -82,7 +82,7 @@ export class RomShare {
   readonly #transport: Transport;
   readonly #log: Log;
   readonly #cb: RomShareCallbacks;
-  readonly #assembler = new StateAssembler();
+  #idleTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** What we hold, once we have it — this is what we can offer others. */
   #mine: RomSource | null = null;
@@ -92,7 +92,7 @@ export class RomShare {
   /** Offers we have been given, by peer, so we know who to ask. */
   #offers = new Map<PeerId, RomOffer>();
   #requested = false;
-  #receiving: { from: PeerId; offer: RomOffer; startedAt: number } | null = null;
+  #receiving: { from: PeerId; offer: RomOffer; assembler: StateAssembler; transferId?: number } | null = null;
   #unsubscribes: Array<() => void> = [];
 
   constructor(transport: Transport, log: Log, cb: RomShareCallbacks) {
@@ -114,6 +114,7 @@ export class RomShare {
     this.#mineBundle = bundle;
     this.#mineHash = await fingerprint(bundle);
     this.#requested = false;
+    clearTimeout(this.#idleTimer);
     this.#receiving = null;
     this.#cb.onProgress(null, '');
     this.offerTo();
@@ -155,7 +156,8 @@ export class RomShare {
     const source = this.available;
     if (!source) return false;
     this.#requested = true;
-    this.#receiving = { from: source.from, offer: source.offer, startedAt: Date.now() };
+    this.#receiving = { from: source.from, offer: source.offer, assembler: new StateAssembler() };
+    this.#watchProgress();
     this.#log.info('asking a peer for their game file', {
       from: source.from,
       name: source.offer.name,
@@ -204,8 +206,10 @@ export class RomShare {
         return;
       }
       case 'rom-decline': {
+        if (this.#receiving?.from !== from) return;
         this.#log.warn('a peer could not send their game file', { from, reason: msg.reason });
         this.#requested = false;
+        clearTimeout(this.#idleTimer);
         this.#receiving = null;
         this.#cb.onProgress(null, msg.reason);
         return;
@@ -219,6 +223,7 @@ export class RomShare {
   forget(peerId: PeerId): void {
     this.#offers.delete(peerId);
     if (this.#receiving?.from === peerId) {
+      clearTimeout(this.#idleTimer);
       this.#receiving = null;
       this.#requested = false;
       this.#cb.onProgress(null, 'the peer sending your game file left');
@@ -229,6 +234,7 @@ export class RomShare {
     for (const off of this.#unsubscribes) off();
     this.#unsubscribes = [];
     this.#offers.clear();
+    clearTimeout(this.#idleTimer);
     this.#receiving = null;
     this.#mine = null;
     this.#mineBundle = null;
@@ -264,25 +270,26 @@ export class RomShare {
     // Unsolicited, or from someone we did not ask: a peer does not get to push
     // megabytes at us because it felt like it.
     if (!receiving || receiving.from !== from) return;
-    if (chunk.totalBytes > MAX_ROM_BYTES) return;
-    if (Date.now() - receiving.startedAt > TRANSFER_TIMEOUT_MS) {
-      this.#receiving = null;
-      this.#requested = false;
-      this.#cb.onProgress(null, 'that transfer took too long, try loading a file yourself');
-      return;
-    }
-
-    const complete = this.#assembler.accept(chunk);
-    const { have, want } = this.#assembler.progress;
+    if (chunk.totalBytes !== receiving.offer.bytes) return;
+    receiving.transferId ??= chunk.transferId;
+    if (receiving.transferId !== chunk.transferId) return;
+    const previous = receiving.assembler.progress.have;
+    const complete = receiving.assembler.accept(chunk);
+    const { have, want } = receiving.assembler.progress;
     if (!complete) {
+      if (have === previous) return;
+      this.#watchProgress();
       this.#cb.onProgress(have / Math.max(want, 1), `receiving ${have}/${want}`);
       return;
     }
+    clearTimeout(this.#idleTimer);
     void this.#accept(complete, receiving.offer);
   }
 
   async #accept(bytes: Uint8Array, offer: RomOffer): Promise<void> {
+    const receiving = this.#receiving;
     const hash = await fingerprint(bytes);
+    if (this.#receiving !== receiving) return;
     if (offer.sha256 && hash && hash !== offer.sha256) {
       this.#log.error('the game file we received does not match what was offered', {
         expected: offer.sha256.slice(0, 12),
@@ -306,6 +313,7 @@ export class RomShare {
       alongside: extras.map((e) => e.name),
       system: offer.system,
     });
+    clearTimeout(this.#idleTimer);
     this.#receiving = null;
     this.#cb.onProgress(null, '');
     this.#cb.onReceived({
@@ -317,8 +325,16 @@ export class RomShare {
     });
   }
 
+  #watchProgress(): void {
+    clearTimeout(this.#idleTimer);
+    this.#idleTimer = setTimeout(() => {
+      this.#fail('no new game data for 60 seconds — try loading the file yourself');
+    }, TRANSFER_IDLE_MS);
+  }
+
   /** Abandon whatever was in flight and say why, leaving the picker usable. */
   #fail(detail: string): void {
+    clearTimeout(this.#idleTimer);
     this.#receiving = null;
     this.#requested = false;
     this.#cb.onProgress(null, detail);

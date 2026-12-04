@@ -1,0 +1,35 @@
+name: Deploy game to GitHub Pages
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/configure-pages@v5
+      - run: node .yarn/releases/yarn-4.18.0.cjs install --immutable
+      - run: node .yarn/releases/yarn-4.18.0.cjs typecheck
+      - run: node tools/verify/verify-romshare-idle.mjs
+      - run: node scripts/check-layering.mjs
+      - run: node ../../node_modules/vite/bin/vite.js build --base=./
+        working-directory: packages/client
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: packages/client/dist
+      - id: publish
+        uses: actions/deploy-pages@v4

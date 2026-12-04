@@ -6,7 +6,7 @@ import { defineConfig, loadEnv } from 'vite';
  * fileURLToPath would widen it.
  */
 const fromHere = (relative: string): string =>
-  decodeURIComponent(new URL(relative, import.meta.url).pathname);
+  decodeURIComponent(new URL(relative, import.meta.url).pathname).replace(/^\/(?=[A-Za-z]:\/)/, '');
 
 const repoRoot = fromHere('../../');
 const sharedEntry = fromHere('../shared/src/index.ts');
