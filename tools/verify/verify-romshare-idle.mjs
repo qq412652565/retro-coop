@@ -22,7 +22,7 @@ try {
   const bundle = encodeRomBundle([{ name: 'sample.zip', bytes: game }]);
   const offer = { t: 'rom-offer', name: 'sample.zip', bytes: bundle.length, sha256: await fingerprint(bundle), system: 'cps' };
   let input, received, detail;
-  const transport = { onInput(fn) { input = fn; return () => {}; }, onControl() { return () => {}; }, sendControl() {} };
+  const transport = { onPeerLeave() { return () => {}; }, onInput(fn) { input = fn; return () => {}; }, onControl() { return () => {}; }, sendControl() {} };
   const share = new RomShare(transport, { info() {}, warn() {}, error() {} }, { onReceived(rom) { received = rom; }, onProgress(_, text) { detail = text; } });
   mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   try {
@@ -45,4 +45,24 @@ try {
     assert.deepEqual(received?.bytes, game);
     console.log('PASS: first chunk timeout, duplicate chunk timeout, retry, slow 8 MiB transfer and byte equality');
   } finally { share.dispose(); mock.timers.reset(); }
+  let attempts = 0;
+  const delivered = [];
+  const sender = new RomShare({ ...transport, trySendFileChunk(part) {
+    if ([1, 2, 4].includes(++attempts)) return false;
+    delivered.push(part);
+    return true;
+  } }, console, { onReceived() {}, onProgress() {} });
+  try {
+    await sender.setMine({ name: 'sample.zip', bytes: game, extras: [], system: 'cps' });
+    sender.onControl('guest', { t: 'rom-request' });
+    const { StateAssembler, decodeRomChunk } = await server.ssrLoadModule('@retro/shared');
+    const assembler = new StateAssembler();
+    const expected = [...chunkRom(0, bundle)].length;
+    for (let i = 0; i < 500 && delivered.length < expected; i++) await sleep(10);
+    let complete;
+    for (const part of delivered) complete = assembler.accept(decodeRomChunk(part));
+    assert.deepEqual(complete, bundle);
+    assert.equal(attempts, expected + 3);
+    console.log('PASS: sender retained all 8 MiB across late channel opening and a full buffer');
+  } finally { sender.dispose(); }
 } finally { await server.close(); }

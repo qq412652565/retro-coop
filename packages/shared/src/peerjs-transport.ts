@@ -577,6 +577,20 @@ export class PeerJsTransport implements Transport {
     }
   }
 
+  trySendFileChunk(payload: Uint8Array<ArrayBuffer>, to: PeerId): boolean {
+    const input = this.#records.get(to)?.input;
+    const channel = input?.dataChannel;
+    if (!input?.open || !channel || channel.readyState !== 'open') return false;
+    if (channel.bufferedAmount + payload.byteLength > 256 * 1024) return false;
+    try {
+      channel.send(payload);
+      return true;
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'OperationError') return false;
+      throw error;
+    }
+  }
+
   sendInput(payload: Uint8Array, to?: PeerId): void {
     for (const record of this.#targets(to)) {
       // Never queue, never retransmit: gotcha #5. A packet that cannot go out

@@ -47,6 +47,7 @@ export interface Transport {
    * host.
    */
   sendInput(payload: Uint8Array, to?: PeerId): void;
+  trySendFileChunk(payload: Uint8Array<ArrayBuffer>, to: PeerId): boolean;
   onInput(cb: (from: PeerId, payload: Uint8Array, receivedAt: number) => void): Unsubscribe;
 
   /** Reliable, ordered, low rate. Slot assignment, joins, goodbyes. */

@@ -81,7 +81,7 @@ function encodeChunk(
   count: number,
   totalBytes: number,
   payload: Uint8Array,
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   const buf = new Uint8Array(STATE_CHUNK_HEADER_BYTES + payload.length);
   const view = new DataView(buf.buffer);
   buf[0] = kind;
@@ -105,7 +105,7 @@ function decodeChunk(kind: number, bytes: Uint8Array): StateChunk | null {
   };
 }
 
-function* chunkBytes(kind: number, transferId: number, data: Uint8Array): Generator<Uint8Array> {
+function* chunkBytes(kind: number, transferId: number, data: Uint8Array): Generator<Uint8Array<ArrayBuffer>> {
   const count = Math.ceil(data.length / STATE_CHUNK_PAYLOAD);
   for (let i = 0; i < count; i += 1) {
     const start = i * STATE_CHUNK_PAYLOAD;
@@ -132,14 +132,14 @@ export const decodeStateChunk = (bytes: Uint8Array): StateChunk | null =>
   decodeChunk(WireKind.StateChunk, bytes);
 
 /** Splits a savestate into chunks. Order does not matter to the receiver. */
-export const chunkState = (transferId: number, state: Uint8Array): Generator<Uint8Array> =>
+export const chunkState = (transferId: number, state: Uint8Array): Generator<Uint8Array<ArrayBuffer>> =>
   chunkBytes(WireKind.StateChunk, transferId, state);
 
 export const decodeRomChunk = (bytes: Uint8Array): StateChunk | null =>
   decodeChunk(WireKind.RomChunk, bytes);
 
 /** Splits a game file into chunks. Paced by the sender, not by this generator. */
-export const chunkRom = (transferId: number, rom: Uint8Array): Generator<Uint8Array> =>
+export const chunkRom = (transferId: number, rom: Uint8Array): Generator<Uint8Array<ArrayBuffer>> =>
   chunkBytes(WireKind.RomChunk, transferId, rom);
 
 export const CHECKSUM_BYTES = 10;

@@ -1,5 +1,6 @@
 import {
   StateAssembler,
+  STATE_CHUNK_HEADER_BYTES,
   chunkRom,
   coerceSystem,
   decodeRomBundle,
@@ -91,6 +92,7 @@ export class RomShare {
   #mineHash = '';
   /** Offers we have been given, by peer, so we know who to ask. */
   #offers = new Map<PeerId, RomOffer>();
+  #sending = new Map<PeerId, symbol>();
   #requested = false;
   #receiving: { from: PeerId; offer: RomOffer; assembler: StateAssembler; transferId?: number } | null = null;
   #unsubscribes: Array<() => void> = [];
@@ -102,6 +104,7 @@ export class RomShare {
     // Subscribes itself, the way Netplay does, rather than making main.ts a
     // switchboard that has to know which messages belong to whom.
     this.#unsubscribes.push(
+      transport.onPeerLeave((peer) => this.forget(peer)),
       transport.onInput((from, bytes) => this.#onWire(from, bytes)),
       transport.onControl((from, msg) => this.onControl(from, msg)),
     );
@@ -221,6 +224,7 @@ export class RomShare {
 
   /** Peer left: drop its offer, and abandon a transfer that was coming from it. */
   forget(peerId: PeerId): void {
+    this.#sending.delete(peerId);
     this.#offers.delete(peerId);
     if (this.#receiving?.from === peerId) {
       clearTimeout(this.#idleTimer);
@@ -233,6 +237,7 @@ export class RomShare {
   dispose(): void {
     for (const off of this.#unsubscribes) off();
     this.#unsubscribes = [];
+    this.#sending.clear();
     this.#offers.clear();
     clearTimeout(this.#idleTimer);
     this.#receiving = null;
@@ -249,18 +254,36 @@ export class RomShare {
    */
   async #send(to: PeerId, bytes: Uint8Array): Promise<void> {
     const transferId = (Date.now() ^ (Math.random() * 0xffffffff)) >>> 0;
-    const chunks = [...chunkRom(transferId, bytes)];
-    this.#log.info('sending our game file to a peer', { to, bytes: bytes.length, chunks: chunks.length });
-    for (let i = 0; i < chunks.length; i += CHUNKS_PER_TICK) {
-      for (const chunk of chunks.slice(i, i + CHUNKS_PER_TICK)) {
-        this.#transport.sendInput(chunk, to);
+    const send = Symbol();
+    this.#sending.set(to, send);
+    let sent = 0;
+    let count = 0;
+    try {
+      for (const chunk of chunkRom(transferId, bytes)) {
+        const deadline = performance.now() + TRANSFER_IDLE_MS;
+        while (true) {
+          if (this.#sending.get(to) !== send) return;
+          if (this.#transport.trySendFileChunk(chunk, to)) break;
+          if (performance.now() >= deadline) throw new Error('file channel stayed unavailable for 60 seconds');
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        sent += chunk.length - STATE_CHUNK_HEADER_BYTES;
+        if (++count % CHUNKS_PER_TICK === 0) {
+          this.#cb.onProgress(sent / bytes.length, `sending ${Math.round(100 * sent / bytes.length)}%`);
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
       }
-      const done = Math.min(i + CHUNKS_PER_TICK, chunks.length);
-      this.#cb.onProgress(done / chunks.length, `sending ${Math.round((done / chunks.length) * 100)}%`);
-      await new Promise((r) => setTimeout(r, 0));
+      if (this.#sending.get(to) !== send) return;
+      this.#cb.onProgress(null, '');
+      this.#log.info('finished queuing game file', { to, bytes: sent });
+    } catch (error) {
+      const reason = 'the host could not send the game file — rejoin to retry';
+      this.#log.warn(reason, { to, detail: String(error) });
+      this.#transport.sendControl({ t: 'rom-decline', reason }, to);
+      this.#cb.onProgress(null, reason);
+    } finally {
+      if (this.#sending.get(to) === send) this.#sending.delete(to);
     }
-    this.#cb.onProgress(null, '');
-    this.#log.info('game file sent', { to });
   }
 
   #onWire(from: PeerId, bytes: Uint8Array): void {
